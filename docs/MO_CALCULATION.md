@@ -1,199 +1,109 @@
-# How molecular orbitals are evaluated
+# How Molecular Orbitals Are Evaluated
 
-Reference for `orca_result_analyzer/mo_engine.py`, which turns the basis set
-and MO coefficients parsed out of an ORCA output file into values on a 3-D
-grid, and then into a Gaussian cube file.
+Reference for `crates/orca_mo_rs/src/mo_engine.rs` (Rust grid evaluator) and `orca_result_analyzer_rust/mo_engine.py` (Python wrapper, cube I/O, and compatibility layer), which evaluate molecular orbitals parsed from ORCA `.out` files on a 3-D grid and write Gaussian `.cube` files.
 
-The intent is that anyone changing this file can check their work against
-something other than "the picture still looks like an orbital" — see
-[Verifying a change](#verifying-a-change) at the end.
+The goal is that anyone changing either the Rust crate or the Python wrapper can verify correctness numerically against independent references rather than by eye — see [Verification and reference agreement](#5-verification-and-reference-agreement-s-through-i).
 
-## The quantity being computed
+## 1. Overview and supported shells
 
-A molecular orbital is a linear combination of atom-centred basis functions:
+A molecular orbital is evaluated as a linear combination of atom-centred contracted Gaussian basis functions:
 
 ```
 psi_i(r) = sum_mu  C[mu][i] * phi_mu(r)
 ```
 
-`C` comes from ORCA's `MOLECULAR ORBITALS` block (`parser.parse_mo_coeffs`),
-and each `phi_mu` is a contracted Gaussian built from the `BASIS SET IN INPUT
-FORMAT` block (`parser.parse_basis_set`). `BasisSetEngine.evaluate_mo_on_grid`
-sums that expression over every grid point.
+`C` comes from ORCA's `MOLECULAR ORBITALS` block (`crates/orca_parser_rs/src/parser.rs`, requiring `!PrintMOs` or `Print[P_MOs] 1`), and each `phi_mu` is built from the `BASIS SET IN INPUT FORMAT` block (`!PrintBasis` or `Print[P_Basis] 2`). `BasisSetEngine.evaluate_mo_on_grid` delegates grid evaluation to Rust `orca_mo_rs::BasisSetEngineRust`, which parallelizes grid points with Rayon and applies a distance cutoff (`exp(-alpha_min * r^2) < 1e-15`).
 
-Everything below is about getting `phi_mu` exactly right. Getting it *nearly*
-right is the failure mode this document exists to prevent: a mis-normalized
-basis function still produces a plausible-looking orbital with lobes in the
-right places and the right symmetry, and only reveals itself when you measure
-a nodal angle.
+### Supported shell types (`S` through `I`)
 
-## Primitives
+ORCA uses pure spherical harmonics for all `l >= 2`:
 
-A Cartesian Gaussian primitive of angular momentum `(l, m, n)` is
+| `type` | Shell | Count | Order |
+|---|---|---|---|
+| 0 | S | 1 | — |
+| 1 | P | 3 | `pz, px, py` |
+| 2 | D (spherical) | 5 | `m = 0, +1, −1, +2, −2` |
+| 3 | F (spherical) | 7 | `m = 0, +1, −1, +2, −2, +3, −3` |
+| 4 | G (spherical) | 9 | `m = 0, +1, −1, …, +4, −4` |
+| 5 | H (spherical) | 11 | `m = 0, +1, −1, …, +5, −5` |
+| 6 | I (spherical) | 13 | `m = 0, +1, −1, …, +6, −6` |
+
+### Refusing unsupported basis sets
+
+Shells beyond `I` (`K` and higher, `l >= 7`) are parsed by letter in `orca_parser_rs` (`S P D F G H I K`) so the engine refuses them by name:
+
+- Both `orca_result_analyzer_rust/mo_engine.py` (`MAX_SUPPORTED_L = 6`) and `orca_mo_rs` (`BasisSetEngineRust::new`) refuse `l >= 7` with `UnsupportedBasisError` / `ValueError` instead of skipping the shell.
+- `mo_analysis` also checks `len(coeffs) == engine.n_basis` and refuses mismatches with an explicit dialog rather than silently truncating the vector.
+
+## 2. Mathematical formulation
+
+### Cartesian Gaussian primitives
+
+A primitive of angular momentum `(l, m, n)` with `L = l + m + n` is
 
 ```
 g(r) = N(alpha, l, m, n) * x^l y^m z^n * exp(-alpha * r^2)
 ```
 
-`N` is `_normalization_prefactor` and makes the primitive unit-normalized
-(`integral |g|^2 dV = 1`):
+`normalization_prefactor` (in `crates/orca_mo_rs/src/mo_engine.rs`) computes `N` so that `integral |g|^2 dV = 1`:
 
 ```
 N = (2*alpha/pi)^(3/4) * sqrt( (8*alpha)^L * l! m! n! / ((2l)! (2m)! (2n)!) )
 ```
 
-with `L = l + m + n`. This follows from the standard form
+### Spherical solid harmonics (`build_sph_defs`)
+
+Real solid harmonics `r^l Y_lm` (without Condon–Shortley phase) are written as polynomials in raw Cartesian monomials. `build_sph_defs` divides each raw monomial coefficient by `n_cart_part(l, m, n)` and normalizes against the closed-form intra-shell overlap `angular_overlap`:
 
 ```
-N = (2*alpha/pi)^(3/4) * (4*alpha)^(L/2) / sqrt((2l-1)!! (2m-1)!! (2n-1)!!)
+S(a, b) = 2^L * (A-1)!! (B-1)!! (C-1)!! * n_cart_part(a) * n_cart_part(b)
 ```
 
-by substituting `(2l-1)!! = (2l)! / (2^l l!)`.
+where `A = a_x + b_x` (zero if any of `A, B, C` is odd). The `d` table uses exact `3.0_f64.sqrt() / 2.0` for `d(x^2-y^2)`.
 
-**The part that matters:** `N` depends on how `L` is *distributed* across the
-three axes, not just on `L`. For an f shell,
+`orca_result_analyzer_rust/mo_engine.py` also exposes `basis_definitions`, `_angular_overlap`, and `shell["basis_data"]` so all shared analytic `C^T S C = I` tests run unchanged against the Rust-backed `BasisSetEngine`.
 
-```
-N(0,0,3) / N(2,0,1) = 1/sqrt(5)
-```
+## 3. ORCA-specific conventions
 
-so `z^3` and `x^2 z` are scaled differently even though both are f functions.
+### Sign convention (`ORCA_INVERTED_COMPONENTS`)
 
-## Shells
+ORCA defines `m = ±3` (for `l >= 3`) and `m = ±4` (for `l >= 4`, including `h` at `l = 5` and `i` at `l = 6`) with the **opposite sign** to standard real solid harmonics, while `m = ±5` and `m = ±6` are **not** inverted.
 
-A shell shares one set of exponents and contraction coefficients across all
-its components. `_precompute_shells` folds the contraction coefficients, the
-per-primitive `N`, and the component weight into a single coefficient array,
-so evaluation is a dot product against `exp(-alpha_k r^2)` per shell.
+After the native `orca_parser_rs::parse_all` pass, `OrcaParser.parse_all` runs the shared `parse_orca_signs` step (`PYTHON_STEPS`), negating those components via `ORCA_INVERTED_COMPONENTS` and setting `data["orca_sign_fix"] = True`.
 
-Components per shell type, in the order ORCA emits them:
+### MO table parsing guards
 
-| type | shell | count | order |
-|---|---|---|---|
-| 0 | S | 1 | — |
-| 1 | P | 3 | pz, px, py |
-| 2 | D (spherical) | 5 | m = 0, +1, −1, +2, −2 |
-| 3 | F (spherical) | 7 | m = 0, +1, −1, +2, −2, +3, −3 |
-| 4 | G (spherical) | 9 | m = 0, +1, −1, …, +4, −4 |
+`crates/orca_parser_rs/src/parser.rs` validates every MO row's AO label against `^\d+[spdfghik]` and terminates on `TIMINGS` or `*` banners, matching Python `parser_electronic.py`.
 
-ORCA writes spherical (`5D`/`7F`) functions for d and above in standard
-output; the engine assumes this.
+## 4. Grid and cube output
 
-## Refusing what cannot be rendered exactly
+- `CalcWorker` and `CubeWriter` are shared verbatim with the Python ORCA plugin (enforced by `scripts/check_python_sync.py`).
+- Cube geometry is in **Bohr** (Z-fastest / C order; `vis._build_grid` reshapes to X-fastest / F order for PyVista `StructuredGrid`). Every Bohr ↔ Angstrom conversion uses `0.529177249`, and negative `NX` voxel counts (Angstrom grids) are honoured.
 
-Anything beyond G (H shells in `aug-cc-pV5Z`, `def2-QZVPP` on heavy elements)
-has no definitions here. `_precompute_shells` raises `UnsupportedBasisError`
-rather than skipping the shell: skipping left `start_idx` unset and
-`current_idx` unadvanced, so every later shell read the wrong slice of the MO
-coefficient vector — a silently wrong orbital with nothing on screen to say
-so.
+## 5. Verification and reference agreement (`s` through `i`)
 
-`mo_analysis` adds a second, broader guard. ORCA prints one coefficient per
-basis function, so if `len(coeffs) != engine.n_basis` the basis set that was
-rebuilt is not the one the coefficients belong to — most often a shell
-`parser.parse_basis_set` did not recognise, since it only matches the letters
-`S P D F G`. That mismatch used to be absorbed by `min(len(raw), n_basis)`,
-which silently truncated the vector and left every coefficient after the gap
-paired with the wrong basis function.
+Changes to either Rust crate or Python wrapper must be verified numerically, never by eye:
 
-Both refusals surface as a dialog naming the cause. Prefer adding that kind
-of guard over a best-effort render: a partially-correct orbital is
-indistinguishable from a correct one by eye.
+1. **Rust engine angular shape & nodal cones (`tests/test_mo_engine_shells.py`, `tests/test_mo_engine.py`)**: Every spherical component (`d` through `i`) evaluated by `orca_mo_rs` is compared against `scipy.special.sph_harm_y` (cosine similarity = `1.000000`), with closed-form nodal cones checked for `f(z^3)` (`39.23°`) and `g(z^4)` (`30.56°`, `70.12°`), and `K` (`l=7`) shells verified to raise `UnsupportedBasisError`.
+2. **Exact normalization (`tests/test_port_orca.py`)**: Closed-form `_angular_overlap` check to `1e-12`.
+3. **Analytic `C^T S C = I` and `orca_plot` cube comparison (`tests/test_mo_orthonormality.py`, `tests/test_mo_reference_orca*.py`)**: All canonical Python ORCA reference tests run directly against the Rust parser and Rust MO engine:
 
-## Spherical components: the subtle part
+| Job | Basis / shells | `max \|C^T S C - I\|` | Tested cubes (0-based MO) | rel. L2 vs `orca_plot` | Cosine similarity |
+|---|---|---|---|---|---|
+| `orca_nico4` | `def2-TZVP` / `def2-QZVP` (`f`, `g` on Ni, 293 / 540 MOs) | `3.3e-6` / `3.1e-6` | 41, 42, 246, 247 / 468, 471 | `1.4e-5` – `4.5e-5` | `>= 1 - 1e-9` |
+| `orca_hi_ecp` | `def2-TZVP` + def2 ECP (HI, 26e⁻) | `1.7e-6` | 13, 14 | `2.2e-6` | `>= 1 - 1e-11` |
+| `orca_ch2_triplet` | UKS triplet CH₂ (α & β) | `< 1e-5` | α 4, 5 / β 3, 4 | `< 5e-5` | `> 0.99999999` |
+| `orca_h2o_631gd` | `6-31G(d)` (18 MOs) | `< 2e-5` | 4, 5, 10, 15 | `< 5e-5` | `> 0.99999999` |
+| `orca_h2o_ccpv5z` | `cc-pV5Z` (`h`, `l=5`, 201 MOs) | `< 5e-5` | 4, 5, 99, 194 | `< 1.2e-4` | `> 0.99999999` |
+| `orca_h2o_ccpv6z` | `cc-pV6Z` (`h` & `i`, `l=6`, 322 MOs) | `3.2e-5` | 4, 5, 100, 181 (`h`-max), 200, 289 (`i`-max) | `9.6e-5` (MO 289) | `0.9999999954` (MO 289) |
 
-Each spherical component is written as a weighted sum of Cartesian monomials.
-For example `f(z^3)` should have the shape of the real solid harmonic
+## 6. Historical bugs
 
-```
-r^3 * Y_30  ~  z(5z^2 - 3r^2)  =  2z^3 - 3x^2 z - 3y^2 z
-```
+Recorded so regressions in subtle, visually plausible failure modes stay visible:
 
-The trap is that `(2, -3, -3)` are the coefficients on the **raw monomials**,
-while the engine evaluates **normalized** Cartesian functions
-`N(l,m,n) * x^l y^m z^n`. Because `N(0,0,3) != N(2,0,1)`, feeding the raw
-coefficients through produces a different polynomial:
-
-```
-0.894 z^3 - 3x^2 z - 3y^2 z        (wrong — not proportional to any Y_lm)
-```
-
-The nodal cone moves from 39.2° to 28.6°, and the lobe proportions are wrong.
-It still renders as a recognisable f orbital.
-
-`_build_sph_defs` handles both halves of the correction:
-
-1. **Shape** — divide each raw coefficient by `N(l,m,n)`, recovering the
-   intended polynomial in the normalized-Cartesian basis.
-2. **Scale** — normalize the whole component so `<phi|phi> = 1`, using the
-   exact angular overlap from `_angular_overlap`. This matches s/p/d, which
-   are already unit-normalized, so components of different `l` mix correctly
-   inside one MO.
-
-The angular overlap is closed-form. For monomials `a` and `b` in the same
-shell the radial part cancels, leaving
-
-```
-S(a,b) = 2^L * (A-1)!! (B-1)!! (C-1)!! * N(a) * N(b)
-```
-
-where `A = a_x + b_x` and so on, zero if any of `A`, `B`, `C` is odd. The
-`2^L` is chosen so a single monomial has `S(a,a) = 1`.
-
-Only the polynomials are hand-written; every constant is derived. This is
-deliberate — the d table was hand-derived and correct, but the f and g tables
-were hand-derived and wrong in two different ways.
-
-## Historical bugs
-
-Both were fixed in v3.12.0. They are recorded here because both were live for
-a long time and neither was visually obvious.
-
-- **f shells** used one hand-typed scalar per component, applied to
-  components mixing different `N` topologies. Five of the seven were
-  distorted; m = ±2 were correct by luck, being the only ones whose monomials
-  share a topology.
-- **g shells** did divide by `N`, but used hand-typed angular prefactors that
-  disagreed *between* components — `g(+2)` came out with about twice the norm
-  of `g(+1)`, so lobes of one component dominated others in a mixed MO.
-
-## Grid and cube output
-
-`CalcWorker` builds a padded bounding box around the molecule, evaluates the
-MO on it, and writes a Gaussian cube. Cube geometry is in **Bohr**; the
-molecule is stored in Angstrom, so the engine converts on the way in
-(`mo_analysis.get_engine`) and `vis.py` converts back on the way out. A
-negative voxel count on the `NX` line means the grid is already in Angstrom —
-`vis._build_grid` honours that flag rather than converting unconditionally.
-
-Cube values are written Z-fastest (C order); PyVista's `StructuredGrid`
-expects points X-fastest (F order), which is why `_build_grid` reshapes and
-re-flattens rather than passing the array straight through.
-
-## Verifying a change
-
-Anything touching the basis functions should be checked numerically, not
-visually. Three independent checks, all in `tests/test_mo_engine.py`:
-
-**1. Shape against an external reference.** A pure basis function must be
-radial × `Y_lm`. This is convention-independent: a program's normalization
-convention fixes an overall constant per component, it cannot make the
-angular part something that is not a spherical harmonic. Compare against
-`scipy.special.sph_harm_y` on random directions; cosine similarity must be
-1.000000 for every component.
-
-**2. Normalization.** Every component of every shell must integrate to 1
-against itself. `TestSphericalShellNormalization` does this on a spherical
-quadrature grid. Unequal norms within a shell mean the same MO coefficients
-produce the wrong linear combination.
-
-**3. Nodal angles.** These have closed forms and are the most sensitive to
-the errors above:
-
-| function | condition | angle from +z |
-|---|---|---|
-| f(z^3) | 5cos²θ = 3 | 39.23° |
-| g(z^4) | cos²θ = (3 ± 2√(6/5))/7 | 30.56°, 70.12° |
-
-A distorted component still has the right symmetry and sign pattern, so
-these angles are usually the first thing to move.
+- **Sync from 5.4.1 to 5.8.1 (fixed in 5.8.1)**:
+  - **Missing ORCA `f`/`g`/`h`/`i` sign conversion**: Until 5.8.1 the Rust plugin lacked `parse_orca_signs`, leaving `m = ±3, ±4` inverted on `def2-TZVP`/`QZVP` and larger basis sets.
+  - **Missing `h`/`i` shells & `d(x^2-y^2)` rounding**: `orca_mo_rs` stopped at `G` (`l = 4`) and used `0.866025` instead of `3.0_f64.sqrt() / 2.0`.
+  - **Short last MO blocks**: `orca_parser_rs` lacked the AO-label filter and `*` terminator, allowing population-analysis rows into 1–2 column last MO blocks.
+  - **Fractional HOMO/LUMO & Hartree-to-eV constant**: Synced `0.1` occupation threshold and CODATA `27.211386` from Python 5.6.0.
+- **Inherited from earlier ORCA plugin versions (fixed in 3.12.0–4.1.3)**: Touching fixed-width MO coefficients, multi-job basis/MO mixing, `f`/`g` spherical harmonic normalization errors (`f(z^3)` nodal cone `28.6°` instead of `39.23°`, `g(+2)` ≈ 2× `g(+1)`), silent shell skipping, and Angstrom-flagged cube scaling.
