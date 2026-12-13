@@ -71,7 +71,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: HiroYokoyama/moleditpy_orca_result_analyzer_plugin
-          ref: 0fedb63196539554aee9fdc4fea97f0937605a29
+          ref: 7344fc14b8fc9b12085f45054db3cbf943e557b0
           path: canonical-python
           persist-credentials: false
       - run: python scripts/check_python_sync.py --source canonical-python

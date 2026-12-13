@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/HiroYokoyama/moleditpy_orca_result_analyzer_plugin",
-  "commit": "0fedb63196539554aee9fdc4fea97f0937605a29",
-  "plugin_version": "5.8.1",
+  "commit": "7344fc14b8fc9b12085f45054db3cbf943e557b0",
+  "plugin_version": "6.0.0",
   "shared_modules": [
     "__init__.py",
     "__main__.py",

@@ -1,8 +1,8 @@
 # Python版との同期範囲
 
-同期元: [ORCA Result Analyzer 5.8.1](https://github.com/HiroYokoyama/moleditpy_orca_result_analyzer_plugin/tree/0fedb63196539554aee9fdc4fea97f0937605a29)
+同期元: [ORCA Result Analyzer 6.0.0](https://github.com/HiroYokoyama/moleditpy_orca_result_analyzer_plugin/tree/7344fc14b8fc9b12085f45054db3cbf943e557b0)
 
-コミット: `0fedb63196539554aee9fdc4fea97f0937605a29`。
+コミット: `7344fc14b8fc9b12085f45054db3cbf943e557b0`。
 「同一」は改行コードと `orca_result_analyzer` → `orca_result_analyzer_rust`
 のパッケージ名置換を除いた全文一致を意味します。UIや解析の変更は原則として
 Python版で行い、共通ファイルをコピーして維持します。
@@ -62,7 +62,7 @@ Python版で行い、共通ファイルをコピーして維持します。
   `CubeWriter`、`CalcWorker`、`read_generation_settings`、`UnsupportedBasisError`
   はPython版からコピーします。`shells`・`start_idx` と正規化ヘルパーも公開API互換のため
   維持し、実際の格子評価はRustで検証します。
-- `__init__.py`: 機能バージョンはPython版と同じ5.8.1です。現行PyO3ツールチェーンに
+- `__init__.py`: 機能バージョンはPython版と同じ6.0.0です。現行PyO3ツールチェーンに
   合わせ、Rust版の対応Python範囲は3.9–3.13です。
 
 ## README用画像
@@ -100,14 +100,14 @@ Python版のテストを弱めたり、Rust版に合わない数値検証を削�
   5.4.1: ゴースト原子（`atom_ghost`、A.U.座標の核電荷0）、NMRの `ghost` とNICS点（`nics`）、
   TDDFT状態の多重度キー（`mult`、三重項を保持、スピン変化行の除外、同エネルギーは出現順）、
   NBO表の連結ラベル（`Cl101` など）、未知の `scan_coord`/`dist` を出力しない点を同期。
-  5.8.1: `S〜K` 基底読み込み、`parse_orca_signs`（`f/g/h/i` 符号反転）、MO行のAOラベル検証と`*`終端、
+  6.0.0: `S〜K` 基底読み込み、`parse_orca_signs`（`f/g/h/i` 符号反転）、MO行のAOラベル検証と`*`終端、
   ORCA 6 SCF Trace の前方/後方ヘッダ探索、開殻Mulliken/Loewdinスピン列・NBO初回表選択、
   ORCA 5 `CD SPECTRUM` 見出し、全虚数振動カウント・`soft_imaginary_count`・`imaginary_freqs`、
   Raman偏光解消度（`raman_depol`）、`is_neb` キーワード判定、`IRC PATH SUMMARY` と `_IRC_Full_trj.xyz`、
   定常点エネルギー検索の行数上限撤廃を同期。
 - `crates/orca_mo_rs/src/mo_engine.rs`: `S〜I`（`l=0..6`）球面調和関数および正確な `d(x^2-y^2)` 係数（`sqrt(3)/2`）を実装。
   共有の球面調和関数・正規化・直交性・節の角度・実MO cube比較テスト（`cc-pV6Z` 含む）を適用します。
-- Rust crateとプラグインのバージョンは今回5.8.1に揃えています。
+- Rust crateとプラグインのバージョンは今回6.0.0に揃えています。
 
 ## 同期チェック
 
