@@ -259,9 +259,12 @@ if _rs is None or not hasattr(_rs, "BasisSetEngineRust"):
     )
 
 # A stale binary would load fine but evaluate with the pre-sync component
-# order (p: pz, px, py), silently drawing wrong orbitals. Refuse it.
+# order (p: pz, px, py), silently drawing wrong orbitals. Refuse it. Test
+# harnesses load this module under a throwaway package whose PLUGIN_VERSION
+# is not a version at all ("test" / "unknown"); there is nothing to match
+# against then, so only a real version number arms the check.
 _rs_version = getattr(_rs, "__version__", None)
-if PLUGIN_VERSION != "unknown" and _rs_version != PLUGIN_VERSION:
+if re.fullmatch(r"\d+(\.\d+)*", PLUGIN_VERSION) and _rs_version != PLUGIN_VERSION:
     raise ImportError(
         f"orca_mo_rs version {_rs_version!r} does not match plugin "
         f"{PLUGIN_VERSION}. Rebuild the Rust extension with "
